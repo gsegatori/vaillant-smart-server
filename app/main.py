@@ -12,7 +12,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from app.cache import PersistentCache
-from app.client import VaillantClient, VaillantQuotaExceeded
+from app.client import VaillantClient, VaillantLoginBackoff, VaillantQuotaExceeded
 from app.config import Settings, get_settings
 from app.messages import get_current_language, get_message as _, set_current_language
 
@@ -67,6 +67,8 @@ def create_app(
         backoff_base_s=settings.retry_backoff_base_s,
         system_cache_ttl_s=settings.system_cache_ttl_s,
         presets=settings.presets,
+        login_backoff_base_s=settings.login_backoff_base_s,
+        login_backoff_max_s=settings.login_backoff_max_s,
     )
 
     async def _quota_resume_loop() -> None:
@@ -146,6 +148,16 @@ def create_app(
             },
         )
 
+    def _login_backoff_http_exception(e: VaillantLoginBackoff) -> HTTPException:
+        return HTTPException(
+            status_code=503,
+            detail={
+                "error": "vaillant_login_backoff",
+                "retry_in_s": round(e.retry_in_s),
+                "message": _("login_backoff", seconds=round(e.retry_in_s)),
+            },
+        )
+
     @app.middleware("http")
     async def _access_log(request: Request, call_next):
         t0 = time.perf_counter()
@@ -213,7 +225,10 @@ def create_app(
             for k, v in snap.items()
         }
 
-    @app.post("/admin/enable")
+    # Anche GET: il binding HTTP di OpenHAB ignora commandMethod a livello di
+    # channel (vale solo sulla Thing) e manda sempre GET, che prendeva 405:
+    # lo switch "Sistema Vaillant attivo" della sitemap non ha mai funzionato.
+    @app.api_route("/admin/enable", methods=["GET", "POST"])
     async def admin_enable():
         app.state.enabled = True
         if app.state.quota_resume_at is not None:
@@ -223,7 +238,7 @@ def create_app(
             log.info("upstream ENABLED")
         return {"enabled": True}
 
-    @app.post("/admin/disable")
+    @app.api_route("/admin/disable", methods=["GET", "POST"])
     async def admin_disable():
         app.state.enabled = False
         # Manuale: cancello eventuale auto-resume cosi' resta OFF finche'
@@ -324,6 +339,8 @@ def create_app(
             result = await client.update_zone_mode(idx, mode)
         except VaillantQuotaExceeded as e:
             raise _quota_http_exception(e) from e
+        except VaillantLoginBackoff as e:
+            raise _login_backoff_http_exception(e) from e
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         # Optimistic update: la PATCH e' confermata, sappiamo per certo il
@@ -343,6 +360,8 @@ def create_app(
             result = await client.set_zone_setpoint(idx, temp)
         except VaillantQuotaExceeded as e:
             raise _quota_http_exception(e) from e
+        except VaillantLoginBackoff as e:
+            raise _login_backoff_http_exception(e) from e
         # Optimistic update del setpoint nella cache zone_info.
         if not cache.patch_value(f"zone_info_{idx}", desired_temperature=temp):
             cache.invalidate(f"zone_info_{idx}")

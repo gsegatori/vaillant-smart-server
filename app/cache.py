@@ -87,7 +87,7 @@ class PersistentCache:
                     age_s = now - cached.fetched_at
                     log.warning(
                         "fetch '%s' failed (%s); serving stale (age=%.0fs)",
-                        key, e, age_s,
+                        key, str(e)[:300], age_s,
                     )
                     return cached.value, True
                 raise

@@ -1,6 +1,6 @@
 [project]
 name = "vaillant-smart-server"
-version = "0.2.0"
+version = "0.2.1"
 description = "FastAPI server attorno a myPyllant per OpenHAB. Cache persistente, serve-stale, retry/backoff, master kill-switch."
 requires-python = ">=3.12"
 dependencies = [
@@ -8,7 +8,9 @@ dependencies = [
     "uvicorn[standard]>=0.27",
     "pydantic>=2.6",
     "pydantic-settings>=2.2",
-    "myPyllant>=0.9.12",
+    # >=0.9.18 risolve la prova ALTCHA aggiunta da Vaillant al login (luglio 2026);
+    # con le versioni precedenti il login prende 403 dal WAF di identity.vaillant-group.com.
+    "myPyllant>=0.9.21",
     "aiohttp>=3.9",
 ]
 

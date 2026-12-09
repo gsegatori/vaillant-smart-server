@@ -663,3 +663,14 @@ def test_current_language_dict_pointer():
     msgs.set_current_language("en")
     assert msgs._cur_lang_msgs is msgs.MESSAGES["en"]
     assert msgs.get_message("quota_exceeded", time="00:05:00") == "Vaillant API quota exceeded, replenish in 00:05:00"
+
+
+def test_admin_enable_disable_anche_via_get(client):
+    """OpenHAB (binding HTTP) manda GET: deve funzionare come la POST."""
+    r = client.get("/admin/disable")
+    assert r.status_code == 200
+    assert r.json() == {"enabled": False}
+    assert client.get("/healthz").json()["enabled"] is False
+    r = client.get("/admin/enable")
+    assert r.status_code == 200
+    assert client.get("/healthz").json()["enabled"] is True

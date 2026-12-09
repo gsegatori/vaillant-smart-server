@@ -135,6 +135,13 @@ class Settings(BaseSettings):
     retries: int = 3
     retry_backoff_base_s: float = 2.0
 
+    # Pausa dopo un login fallito: niente nuovi tentativi finche' non scade,
+    # gli endpoint servono la cache. Raddoppia a ogni fallimento consecutivo
+    # (60s, 120s, 240s, ...) fino al massimo, si azzera al primo login riuscito.
+    # Senza questa pausa ogni poll di OH rifaceva il login: 24 tentativi/min.
+    login_backoff_base_s: float = 60.0
+    login_backoff_max_s: float = 3600.0
+
     # Cache in-memory del System object Vaillant lato client. Tutti i read
     # endpoint (zone-info, water-pressure, zones, system-info, gas) riusano
     # lo stesso fetch entro questo TTL. Le write invalidano dopo PATCH

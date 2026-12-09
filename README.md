@@ -8,6 +8,7 @@ Caratteristiche chiave per **non farsi rate-limitare da Vaillant**:
 - **TTL diverso per ogni tipo di dato**: gas 4h (cambia mensile), zone 5 min, water pressure 10 min, ecc.
 - **Single-flight** per chiave: due richieste concorrenti scatenano una sola chiamata upstream.
 - **Serve-stale-on-error**: se l'API Vaillant ti banna o e' giu', gli endpoint ritornano l'ultimo valore noto invece di errore.
+- **Pausa sul login fallito**: dopo un login respinto niente nuovi tentativi per 1 min, poi 2, 4, ... fino a 1 h (`LOGIN_BACKOFF_*`); intanto si serve la cache. Prima ogni poll di OpenHAB rifaceva il login (24/min).
 - **Retry exp-backoff** sui transient (timeout, ClientError, ConnectionError) — default 3 tentativi con `2^attempt` secondi di pausa.
 - **Master kill-switch** (`POST /admin/disable` / `POST /admin/enable`): quando disabilitato, gli endpoint servono solo cache (anche scaduta) e **non chiamano Vaillant** — utile per liberare l'API mentre usi l'app ufficiale myVaillant.
 
@@ -100,7 +101,7 @@ app/
 ├── messages.py       i18n message catalogs (English and Italian)
 └── main.py           FastAPI app + endpoints + middleware access log
 
-tests/                17 test unitari (cache + endpoint con FakeClient mocked)
+tests/                52 test unitari (cache, endpoint con FakeClient, pausa sul login, config)
 Dockerfile            multi-stage non-root su python:3.12-slim
 docker-compose.yml    host network, healthcheck su /healthz
 update.sh             deploy/auto-update helper (clone -> pull -> rebuild)
@@ -109,7 +110,7 @@ update.sh             deploy/auto-update helper (clone -> pull -> rebuild)
 ## Test
 
 ```bash
-.venv/bin/pytest                # 17 test verdi
+.venv/bin/pytest                # 52 test verdi
 ```
 
 Niente test che richiede credenziali Vaillant reali; tutti via `FakeVaillantClient` in `tests/conftest.py`. Lo smoke contro Vaillant reale e' a discrezione (`python -m app.main` + curl).

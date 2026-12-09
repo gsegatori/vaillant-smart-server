@@ -3,6 +3,7 @@
 - Login lazy + token refresh automatico.
 - Retry exp-backoff su transient errors.
 - Login lock per evitare doppi login concorrenti.
+- Pausa crescente dopo un login fallito (niente login a raffica verso Vaillant).
 - Tutti i metodi ritornano dict serializzabili (no oggetti myPyllant), cosi' la cache JSON funziona.
 """
 from __future__ import annotations
@@ -22,6 +23,7 @@ from myPyllant.enums import DeviceDataBucketResolution, DHWOperationMode, ZoneOp
 from myPyllant.models import ZoneTimeProgram
 
 from app.config import DEFAULT_PRESETS, Preset
+from app.messages import get_message as _
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +44,29 @@ class VaillantQuotaExceeded(Exception):
         super().__init__(f"Vaillant quota exceeded, replenish in {replenish_in}")
 
 
+class VaillantLoginBackoff(Exception):
+    """Login in pausa dopo un fallimento: nessuna chiamata a Vaillant finche' non scade.
+
+    Non e' un errore di rete, quindi _with_retry non la ritenta: risale subito
+    e la cache serve il valore vecchio.
+    """
+
+    def __init__(self, retry_in_s: float, last_error: str = "") -> None:
+        self.retry_in_s = retry_in_s
+        self.last_error = last_error
+        super().__init__(f"login Vaillant in pausa, nuovo tentativo tra {retry_in_s:.0f}s")
+
+
+def _short(e: BaseException, limit: int = 300) -> str:
+    """Testo dell'eccezione accorciato: i 403 del WAF Vaillant si portano dietro
+    una pagina HTML intera, che riempiva il log a ogni tentativo."""
+    try:
+        text = str(e)
+    except Exception:
+        text = type(e).__name__
+    return text if len(text) <= limit else text[:limit] + "...[troncato]"
+
+
 class VaillantClient:
     """Client thread-safe-async per myPyllant con retry interno."""
 
@@ -55,6 +80,8 @@ class VaillantClient:
         backoff_base_s: float = 2.0,
         system_cache_ttl_s: float = 60.0,
         presets: dict[str, Preset] = DEFAULT_PRESETS,
+        login_backoff_base_s: float = 60.0,
+        login_backoff_max_s: float = 3600.0,
     ) -> None:
         self._user = user
         self._password = password
@@ -65,6 +92,13 @@ class VaillantClient:
         self.presets = presets
         self._api: MyPyllantAPI | None = None
         self._login_lock = asyncio.Lock()
+
+        # Pausa dopo login fallito: vedi _ensure_authenticated.
+        self._login_backoff_base = login_backoff_base_s
+        self._login_backoff_max = login_backoff_max_s
+        self._login_failures = 0
+        self._login_blocked_until = 0.0  # time.monotonic()
+        self._login_last_error = ""
 
         # Cache in-memory del System: TUTTI i read endpoint riusano lo
         # stesso fetch entro questo TTL. Le write invalidano dopo PATCH.
@@ -101,11 +135,42 @@ class VaillantClient:
                         pass
                     self._api = None
 
+            # Dopo un login fallito non riprovo finche' la pausa non e' scaduta:
+            # ogni poll di OH (4 chiavi x 2/min x 3 retry) rifaceva il login,
+            # 24 tentativi al minuto per mesi verso identity.vaillant-group.com.
+            remaining = self._login_blocked_until - time.monotonic()
+            if remaining > 0:
+                raise VaillantLoginBackoff(remaining, self._login_last_error)
+
             # full login (solo dopo il successo aggiorno self._api,
             # cosi' non lasciamo lo stato in mezzo se login fallisce)
             log.info("Vaillant API: login")
             api = MyPyllantAPI(self._user, self._password, self._brand, self._country)
-            await api.login()
+            try:
+                await api.login()
+            except Exception as e:
+                # MyPyllantAPI apre la sua sessione aiohttp nel costruttore:
+                # se il login fallisce va chiusa qui, altrimenti resta appesa
+                # ("Unclosed client session" a ogni tentativo).
+                try:
+                    await api.aiohttp_session.close()
+                except Exception:
+                    pass
+                self._login_failures += 1
+                pause = min(
+                    self._login_backoff_base * 2 ** (self._login_failures - 1),
+                    self._login_backoff_max,
+                )
+                self._login_blocked_until = time.monotonic() + pause
+                self._login_last_error = _short(e)
+                log.error(_(
+                    "log_login_failed", count=self._login_failures,
+                    error=self._login_last_error, seconds=round(pause),
+                ))
+                raise
+            self._login_failures = 0
+            self._login_blocked_until = 0.0
+            self._login_last_error = ""
             self._api = api
             expires = getattr(api, "oauth_session_expires", None)
             log.info(
@@ -135,22 +200,22 @@ class VaillantClient:
                     wait = self._backoff ** (attempt - 1)
                     log.warning(
                         "Vaillant call failed (attempt %d/%d): %s; retry in %.1fs",
-                        attempt, self._retries, e, wait,
+                        attempt, self._retries, _short(e), wait,
                     )
                     await asyncio.sleep(wait)
                 else:
-                    log.error("Vaillant call failed permanently after %d attempts: %s", self._retries, e)
+                    log.error("Vaillant call failed permanently after %d attempts: %s", self._retries, _short(e))
             except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError) as e:
                 last_exc = e
                 if attempt < self._retries:
                     wait = self._backoff ** (attempt - 1)
                     log.warning(
                         "Vaillant call failed (attempt %d/%d): %s; retry in %.1fs",
-                        attempt, self._retries, e, wait,
+                        attempt, self._retries, _short(e), wait,
                     )
                     await asyncio.sleep(wait)
                 else:
-                    log.error("Vaillant call failed permanently after %d attempts: %s", self._retries, e)
+                    log.error("Vaillant call failed permanently after %d attempts: %s", self._retries, _short(e))
         assert last_exc is not None
         raise last_exc
 

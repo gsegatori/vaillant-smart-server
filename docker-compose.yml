@@ -7,6 +7,13 @@ services:
     env_file: .env
     volumes:
       - ./data:/data
+    # Rotazione log: senza limiti il json-file di Docker cresce per sempre
+    # (coi 403 Vaillant ogni riga si portava dietro una pagina HTML intera).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:${BIND_PORT:-5000}/healthz"]
       interval: 30s

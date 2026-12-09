@@ -22,6 +22,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         "log_was_already_off": " (was already OFF)",
         "log_upstream_enabled_manual": "upstream ENABLED (manual override of quota auto-resume)",
         "log_upstream_disabled": "upstream DISABLED (cache-only mode, auto-resume cancelled)",
+        "login_backoff": "Vaillant login failed, next attempt in {seconds}s",
+        "log_login_failed": "Vaillant API: login failed ({count} in a row): {error}; next attempt in {seconds}s",
     },
     "it": {
         # HTTPException detail message
@@ -34,6 +36,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         "log_was_already_off": " (era gia' OFF)",
         "log_upstream_enabled_manual": "upstream ENABLED (manual override del quota auto-resume)",
         "log_upstream_disabled": "upstream DISABLED (cache-only mode, auto-resume cancellato)",
+        "login_backoff": "Login Vaillant fallito, nuovo tentativo tra {seconds}s",
+        "log_login_failed": "Vaillant API: login fallito ({count} di fila): {error}; prossimo tentativo tra {seconds}s",
     },
 }
 
