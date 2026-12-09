@@ -10,7 +10,9 @@ dependencies = [
     "pydantic-settings>=2.2",
     # >=0.9.18 risolve la prova ALTCHA aggiunta da Vaillant al login (luglio 2026);
     # con le versioni precedenti il login prende 403 dal WAF di identity.vaillant-group.com.
-    "myPyllant>=0.9.21",
+    # <0.10: app/upstream_guard.py si aggancia a CountingClientSession._request;
+    # prima di salire di versione verificare che esista ancora (c'e' un test).
+    "myPyllant>=0.9.21,<0.10",
     "aiohttp>=3.9",
 ]
 

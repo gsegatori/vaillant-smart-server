@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import time
+from collections import deque
 from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -24,6 +25,7 @@ from myPyllant.models import ZoneTimeProgram
 
 from app.config import DEFAULT_PRESETS, Preset
 from app.messages import get_message as _
+from app.upstream_guard import VaillantPaused
 
 log = logging.getLogger(__name__)
 
@@ -44,17 +46,17 @@ class VaillantQuotaExceeded(Exception):
         super().__init__(f"Vaillant quota exceeded, replenish in {replenish_in}")
 
 
-class VaillantLoginBackoff(Exception):
-    """Login in pausa dopo un fallimento: nessuna chiamata a Vaillant finche' non scade.
+class VaillantLoginBackoff(VaillantPaused):
+    """Login in pausa (dopo un fallimento o per il tetto di login/ora): nessuna
+    chiamata a Vaillant finche' non scade.
 
     Non e' un errore di rete, quindi _with_retry non la ritenta: risale subito
     e la cache serve il valore vecchio.
     """
 
     def __init__(self, retry_in_s: float, last_error: str = "") -> None:
-        self.retry_in_s = retry_in_s
         self.last_error = last_error
-        super().__init__(f"login Vaillant in pausa, nuovo tentativo tra {retry_in_s:.0f}s")
+        super().__init__(retry_in_s, f"login Vaillant in pausa, nuovo tentativo tra {retry_in_s:.0f}s")
 
 
 def _short(e: BaseException, limit: int = 300) -> str:
@@ -82,6 +84,7 @@ class VaillantClient:
         presets: dict[str, Preset] = DEFAULT_PRESETS,
         login_backoff_base_s: float = 60.0,
         login_backoff_max_s: float = 3600.0,
+        max_logins_per_hour: int = 4,
     ) -> None:
         self._user = user
         self._password = password
@@ -99,6 +102,11 @@ class VaillantClient:
         self._login_failures = 0
         self._login_blocked_until = 0.0  # time.monotonic()
         self._login_last_error = ""
+
+        # Tetto ai login (riusciti o no) nella finestra di un'ora: il login completo
+        # e' l'operazione che il WAF Vaillant guarda. Normale: 1 login, poi refresh.
+        self._max_logins = max_logins_per_hour
+        self._login_times: deque[float] = deque()
 
         # Cache in-memory del System: TUTTI i read endpoint riusano lo
         # stesso fetch entro questo TTL. Le write invalidano dopo PATCH.
@@ -127,8 +135,10 @@ class VaillantClient:
                     log.info("Vaillant API: token expired/missing, refreshing")
                     await self._api.refresh_token()
                     return self._api
+                except VaillantPaused:
+                    raise  # tetto raggiunto: la sessione resta, si riprova dopo
                 except Exception as e:
-                    log.warning("Vaillant API: refresh_token failed (%s), full re-login", e)
+                    log.warning("Vaillant API: refresh_token failed (%s), full re-login", _short(e))
                     try:
                         await self._api.aiohttp_session.close()
                     except Exception:
@@ -142,12 +152,34 @@ class VaillantClient:
             if remaining > 0:
                 raise VaillantLoginBackoff(remaining, self._login_last_error)
 
+            # Tetto ai login/ora, indipendente dagli errori: copre anche un bug che
+            # facesse login riusciti a ripetizione.
+            now_m = time.monotonic()
+            while self._login_times and now_m - self._login_times[0] >= 3600:
+                self._login_times.popleft()
+            if self._max_logins > 0 and len(self._login_times) >= self._max_logins:
+                retry_in = 3600 - (now_m - self._login_times[0])
+                log.error(
+                    "Vaillant API: TETTO login raggiunto (%d nell'ultima ora, max %d); "
+                    "prossimo tentativo tra %.0fs. Se succede, c'e' un bug.",
+                    len(self._login_times), self._max_logins, retry_in,
+                )
+                raise VaillantLoginBackoff(retry_in, f"tetto di {self._max_logins} login/ora")
+            self._login_times.append(now_m)
+
             # full login (solo dopo il successo aggiorno self._api,
             # cosi' non lasciamo lo stato in mezzo se login fallisce)
             log.info("Vaillant API: login")
             api = MyPyllantAPI(self._user, self._password, self._brand, self._country)
             try:
                 await api.login()
+            except VaillantPaused:
+                # tetto richieste raggiunto a meta' login: non e' un login fallito
+                try:
+                    await api.aiohttp_session.close()
+                except Exception:
+                    pass
+                raise
             except Exception as e:
                 # MyPyllantAPI apre la sua sessione aiohttp nel costruttore:
                 # se il login fallisce va chiusa qui, altrimenti resta appesa
@@ -178,6 +210,19 @@ class VaillantClient:
                 expires.isoformat() if expires else "<None>",
             )
             return self._api
+
+    def upstream_stats(self) -> dict[str, Any]:
+        """Stato di login/pause per /admin/upstream (nessuna chiamata a Vaillant)."""
+        now_m = time.monotonic()
+        while self._login_times and now_m - self._login_times[0] >= 3600:
+            self._login_times.popleft()
+        return {
+            "logins_last_hour": len(self._login_times),
+            "max_logins_per_hour": self._max_logins,
+            "login_failures_in_a_row": self._login_failures,
+            "login_backoff_remaining_s": max(0, round(self._login_blocked_until - now_m)),
+            "last_login_error": self._login_last_error or None,
+        }
 
     async def _with_retry(self, coro_factory):
         last_exc: BaseException | None = None

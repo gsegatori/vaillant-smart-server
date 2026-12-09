@@ -9,6 +9,8 @@ Caratteristiche chiave per **non farsi rate-limitare da Vaillant**:
 - **Single-flight** per chiave: due richieste concorrenti scatenano una sola chiamata upstream.
 - **Serve-stale-on-error**: se l'API Vaillant ti banna o e' giu', gli endpoint ritornano l'ultimo valore noto invece di errore.
 - **Pausa sul login fallito**: dopo un login respinto niente nuovi tentativi per 1 min, poi 2, 4, ... fino a 1 h (`LOGIN_BACKOFF_*`); intanto si serve la cache. Prima ogni poll di OpenHAB rifaceva il login (24/min).
+- **Pausa per chiave dopo una lettura fallita** (`CACHE_FAILURE_COOLDOWN_S`, max il TTL della chiave): niente nuovi fetch a ogni poll mentre Vaillant e' in errore.
+- **Tetti assoluti anti-ban** (`MAX_REQUESTS_PER_HOUR=120`, `MAX_LOGINS_PER_HOUR=4`): valgono anche se le chiamate riescono, agganciati alla sessione HTTP di myPyllant (`app/upstream_guard.py`), quindi coprono ogni percorso di codice. Uso normale: ~5-10 richieste/ora. Contatori in `GET /admin/upstream`.
 - **Retry exp-backoff** sui transient (timeout, ClientError, ConnectionError) — default 3 tentativi con `2^attempt` secondi di pausa.
 - **Master kill-switch** (`POST /admin/disable` / `POST /admin/enable`): quando disabilitato, gli endpoint servono solo cache (anche scaduta) e **non chiamano Vaillant** — utile per liberare l'API mentre usi l'app ufficiale myVaillant.
 
@@ -101,7 +103,7 @@ app/
 ├── messages.py       i18n message catalogs (English and Italian)
 └── main.py           FastAPI app + endpoints + middleware access log
 
-tests/                54 test unitari (cache, endpoint con FakeClient, pause su login e letture fallite, config)
+tests/                60 test unitari (cache, endpoint con FakeClient, pause e tetti anti-ban, config)
 Dockerfile            multi-stage non-root su python:3.12-slim
 docker-compose.yml    host network, healthcheck su /healthz
 update.sh             deploy/auto-update helper (clone -> pull -> rebuild)
@@ -110,7 +112,7 @@ update.sh             deploy/auto-update helper (clone -> pull -> rebuild)
 ## Test
 
 ```bash
-.venv/bin/pytest                # 54 test verdi
+.venv/bin/pytest                # 60 test verdi
 ```
 
 Niente test che richiede credenziali Vaillant reali; tutti via `FakeVaillantClient` in `tests/conftest.py`. Lo smoke contro Vaillant reale e' a discrezione (`python -m app.main` + curl).

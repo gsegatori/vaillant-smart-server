@@ -146,6 +146,12 @@ class Settings(BaseSettings):
     # min(TTL della chiave, questo valore): si serve il valore vecchio.
     cache_failure_cooldown_s: float = 300.0
 
+    # Tetti assoluti nella finestra di un'ora, indipendenti dagli errori: oltre,
+    # niente chiamate a Vaillant e si serve la cache. Uso normale: ~5-10
+    # richieste/ora e 1 login (poi solo refresh del token). 0 = senza tetto.
+    max_requests_per_hour: int = 120
+    max_logins_per_hour: int = 4
+
     # Cache in-memory del System object Vaillant lato client. Tutti i read
     # endpoint (zone-info, water-pressure, zones, system-info, gas) riusano
     # lo stesso fetch entro questo TTL. Le write invalidano dopo PATCH

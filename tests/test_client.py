@@ -119,3 +119,31 @@ async def test_login_riuscito_azzera_la_pausa(fake_api, monkeypatch):
     assert await c.get_water_pressure() == 1.7
     assert c._login_failures == 0
     assert c._login_blocked_until == 0.0
+
+
+async def test_tetto_login_anche_se_riescono(fake_api, monkeypatch):
+    """Un bug che facesse login riusciti a ripetizione viene fermato dal tetto/ora."""
+    c = VaillantClient("u", "p", "vaillant", "italy", retries=1, max_logins_per_hour=4)
+    now = [1000.0]
+    monkeypatch.setattr(client_mod.time, "monotonic", lambda: now[0])
+    fake_api.fail_login = False
+
+    # token gia' scaduto a ogni giro e refresh che fallisce -> re-login ogni volta
+    orig_login = _FakeAPI.login
+
+    async def login_scaduto(self):
+        await orig_login(self)
+        self.oauth_session_expires = datetime.now(UTC) - timedelta(seconds=1)
+
+    monkeypatch.setattr(_FakeAPI, "login", login_scaduto)
+    c.invalidate_system_cache()
+    for _ in range(4):
+        assert await c.get_water_pressure() == 1.7
+        c.invalidate_system_cache()
+        now[0] += 60
+    assert _logins(fake_api) == 4
+
+    with pytest.raises(VaillantLoginBackoff):
+        await c.get_water_pressure()
+    assert _logins(fake_api) == 4
+    assert c.upstream_stats()["logins_last_hour"] == 4

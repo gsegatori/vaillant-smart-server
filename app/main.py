@@ -12,9 +12,11 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from app.cache import PersistentCache
+from app import upstream_guard
 from app.client import VaillantClient, VaillantLoginBackoff, VaillantQuotaExceeded
 from app.config import Settings, get_settings
 from app.messages import get_current_language, get_message as _, set_current_language
+from app.upstream_guard import VaillantPaused
 
 
 def _parse_replenish_to_seconds(replenish: str) -> int:
@@ -57,6 +59,11 @@ def create_app(
     if not settings.vaillant_user or not settings.vaillant_password:
         log.warning(_("log_env_credentials_missing"))
 
+    # Tetto alle richieste HTTP verso Vaillant (vale per ogni percorso di codice).
+    upstream_guard.guard.max_requests = settings.max_requests_per_hour
+    if upstream_guard.install():
+        log.info("tetto richieste Vaillant attivo: max %d/ora", settings.max_requests_per_hour)
+
     cache = cache or PersistentCache(settings.cache_file, settings.cache_failure_cooldown_s)
     client = client or VaillantClient(
         settings.vaillant_user,
@@ -69,6 +76,7 @@ def create_app(
         presets=settings.presets,
         login_backoff_base_s=settings.login_backoff_base_s,
         login_backoff_max_s=settings.login_backoff_max_s,
+        max_logins_per_hour=settings.max_logins_per_hour,
     )
 
     async def _quota_resume_loop() -> None:
@@ -148,13 +156,14 @@ def create_app(
             },
         )
 
-    def _login_backoff_http_exception(e: VaillantLoginBackoff) -> HTTPException:
+    def _paused_http_exception(e: VaillantPaused) -> HTTPException:
+        is_login = isinstance(e, VaillantLoginBackoff)
         return HTTPException(
             status_code=503,
             detail={
-                "error": "vaillant_login_backoff",
+                "error": "vaillant_login_backoff" if is_login else "vaillant_rate_capped",
                 "retry_in_s": round(e.retry_in_s),
-                "message": _("login_backoff", seconds=round(e.retry_in_s)),
+                "message": _("login_backoff" if is_login else "rate_capped", seconds=round(e.retry_in_s)),
             },
         )
 
@@ -211,6 +220,19 @@ def create_app(
     @app.get("/admin/cache")
     async def admin_cache():
         return cache.snapshot()
+
+    @app.get("/admin/upstream")
+    async def admin_upstream():
+        """Quante chiamate a Vaillant nell'ultima ora e stato delle pause.
+        Non chiama Vaillant: serve a OpenHAB per tenere d'occhio il traffico."""
+        stats = client.upstream_stats() if hasattr(client, "upstream_stats") else {}
+        return {
+            "enabled": app.state.enabled,
+            "requests_last_hour": upstream_guard.guard.requests_last_hour(),
+            "max_requests_per_hour": upstream_guard.guard.max_requests,
+            "guard_installed": upstream_guard.is_installed(),
+            **stats,
+        }
 
     @app.get("/admin/cache/summary")
     async def admin_cache_summary():
@@ -339,8 +361,8 @@ def create_app(
             result = await client.update_zone_mode(idx, mode)
         except VaillantQuotaExceeded as e:
             raise _quota_http_exception(e) from e
-        except VaillantLoginBackoff as e:
-            raise _login_backoff_http_exception(e) from e
+        except VaillantPaused as e:
+            raise _paused_http_exception(e) from e
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         # Optimistic update: la PATCH e' confermata, sappiamo per certo il
@@ -360,8 +382,8 @@ def create_app(
             result = await client.set_zone_setpoint(idx, temp)
         except VaillantQuotaExceeded as e:
             raise _quota_http_exception(e) from e
-        except VaillantLoginBackoff as e:
-            raise _login_backoff_http_exception(e) from e
+        except VaillantPaused as e:
+            raise _paused_http_exception(e) from e
         # Optimistic update del setpoint nella cache zone_info.
         if not cache.patch_value(f"zone_info_{idx}", desired_temperature=temp):
             cache.invalidate(f"zone_info_{idx}")
@@ -376,6 +398,8 @@ def create_app(
             result = await client.update_dhw_temperature(idx, temp)
         except VaillantQuotaExceeded as e:
             raise _quota_http_exception(e) from e
+        except VaillantPaused as e:
+            raise _paused_http_exception(e) from e
         if "error" in result:
             raise HTTPException(status_code=404, detail=result["error"])
         # Optimistic update of DHW setpoint in cache, or invalidate if not cached.
@@ -401,6 +425,8 @@ def create_app(
             return await client.apply_preset(preset_upper)
         except VaillantQuotaExceeded as e:
             raise _quota_http_exception(e) from e
+        except VaillantPaused as e:
+            raise _paused_http_exception(e) from e
 
     @app.get("/get-water-pressure")
     async def get_water_pressure():
