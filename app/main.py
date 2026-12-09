@@ -57,7 +57,7 @@ def create_app(
     if not settings.vaillant_user or not settings.vaillant_password:
         log.warning(_("log_env_credentials_missing"))
 
-    cache = cache or PersistentCache(settings.cache_file)
+    cache = cache or PersistentCache(settings.cache_file, settings.cache_failure_cooldown_s)
     client = client or VaillantClient(
         settings.vaillant_user,
         settings.vaillant_password,

@@ -101,7 +101,7 @@ app/
 ├── messages.py       i18n message catalogs (English and Italian)
 └── main.py           FastAPI app + endpoints + middleware access log
 
-tests/                52 test unitari (cache, endpoint con FakeClient, pausa sul login, config)
+tests/                54 test unitari (cache, endpoint con FakeClient, pause su login e letture fallite, config)
 Dockerfile            multi-stage non-root su python:3.12-slim
 docker-compose.yml    host network, healthcheck su /healthz
 update.sh             deploy/auto-update helper (clone -> pull -> rebuild)
@@ -110,7 +110,7 @@ update.sh             deploy/auto-update helper (clone -> pull -> rebuild)
 ## Test
 
 ```bash
-.venv/bin/pytest                # 52 test verdi
+.venv/bin/pytest                # 54 test verdi
 ```
 
 Niente test che richiede credenziali Vaillant reali; tutti via `FakeVaillantClient` in `tests/conftest.py`. Lo smoke contro Vaillant reale e' a discrezione (`python -m app.main` + curl).

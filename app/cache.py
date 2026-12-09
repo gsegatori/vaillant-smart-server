@@ -5,6 +5,8 @@ Pattern:
 - Se l'entry esiste e non e' scaduta: ritorna subito.
 - Altrimenti acquisisce un lock per quella chiave (single-flight) e chiama fetcher.
 - Se fetcher fallisce ma c'e' un valore vecchio in cache: lo ritorna marcato stale.
+- Dopo un fallimento la chiave va in pausa (min(TTL, failure_cooldown_s)): niente
+  nuovi fetch finche' non scade, si serve lo stale (o si rilancia l'ultimo errore).
 - Persistenza atomica via tempfile + rename.
 """
 from __future__ import annotations
@@ -30,9 +32,15 @@ class _Entry:
 
 
 class PersistentCache:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, failure_cooldown_s: float = 300.0) -> None:
         self._path = Path(path)
         self._data: dict[str, _Entry] = {}
+        # Pausa per chiave dopo un fetch fallito. Senza, ogni poll di OH su una
+        # chiave scaduta rifaceva la chiamata (x3 retry) anche con Vaillant in
+        # errore: decine di chiamate al minuto, che Vaillant punisce col ban.
+        self._failure_cooldown = failure_cooldown_s
+        self._retry_after: dict[str, float] = {}
+        self._last_error: dict[str, BaseException] = {}
         self._write_lock = asyncio.Lock()
         self._key_locks: dict[str, asyncio.Lock] = {}
         self._load_from_disk()
@@ -69,6 +77,9 @@ class PersistentCache:
         cached = self._data.get(key)
         if cached and not force_refresh and self._is_fresh(cached, now):
             return cached.value, False
+        paused = self._paused(key, now, cached, force_refresh)
+        if paused is not None:
+            return paused
 
         async with self._key_lock(key):
             # re-check inside lock (another task may have refreshed)
@@ -76,21 +87,41 @@ class PersistentCache:
             cached = self._data.get(key)
             if cached and not force_refresh and self._is_fresh(cached, now):
                 return cached.value, False
+            paused = self._paused(key, now, cached, force_refresh)
+            if paused is not None:
+                return paused
 
             try:
                 value = await fetcher()
                 self._data[key] = _Entry(value=value, fetched_at=now, ttl_seconds=ttl_seconds)
+                self._retry_after.pop(key, None)
+                self._last_error.pop(key, None)
                 await self._persist()
                 return value, False
             except Exception as e:
+                cooldown = min(self._failure_cooldown, ttl_seconds)
+                if cooldown > 0:
+                    self._retry_after[key] = now + cooldown
+                    self._last_error[key] = e
                 if cached is not None:
                     age_s = now - cached.fetched_at
                     log.warning(
-                        "fetch '%s' failed (%s); serving stale (age=%.0fs)",
-                        key, str(e)[:300], age_s,
+                        "fetch '%s' failed (%s); serving stale (age=%.0fs), next try in %.0fs",
+                        key, str(e)[:300], age_s, cooldown,
                     )
                     return cached.value, True
                 raise
+
+    def _paused(
+        self, key: str, now: float, cached: _Entry | None, force_refresh: bool
+    ) -> tuple[Any, bool] | None:
+        """Se la chiave e' in pausa dopo un errore: stale se c'e', altrimenti
+        rilancia l'ultimo errore. None = nessuna pausa, si puo' fare il fetch."""
+        if force_refresh or now >= self._retry_after.get(key, 0.0):
+            return None
+        if cached is not None:
+            return cached.value, True
+        raise self._last_error[key]
 
     async def serve_only(self, key: str) -> Any | None:
         """Ritorna SEMPRE quello che e' in cache anche se scaduto, senza chiamare il fetcher.

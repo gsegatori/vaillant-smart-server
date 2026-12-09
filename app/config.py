@@ -142,6 +142,10 @@ class Settings(BaseSettings):
     login_backoff_base_s: float = 60.0
     login_backoff_max_s: float = 3600.0
 
+    # Dopo un fetch fallito la chiave non viene richiesta a Vaillant per
+    # min(TTL della chiave, questo valore): si serve il valore vecchio.
+    cache_failure_cooldown_s: float = 300.0
+
     # Cache in-memory del System object Vaillant lato client. Tutti i read
     # endpoint (zone-info, water-pressure, zones, system-info, gas) riusano
     # lo stesso fetch entro questo TTL. Le write invalidano dopo PATCH

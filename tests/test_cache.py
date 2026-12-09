@@ -141,3 +141,57 @@ async def test_serve_only_returns_cached_even_expired(tmp_path):
     await c.get_or_fetch("k", 0, fetcher)
     assert await c.serve_only("k") == "value"
     assert await c.serve_only("missing") is None
+
+
+async def test_dopo_errore_la_chiave_va_in_pausa(tmp_path, monkeypatch):
+    """Dopo un fetch fallito non si richiama Vaillant finche' la pausa non scade."""
+    import app.cache as cache_mod
+
+    now = [1000.0]
+    monkeypatch.setattr(cache_mod.time, "time", lambda: now[0])
+    c = PersistentCache(tmp_path / "c.json", failure_cooldown_s=120)
+    calls = {"ok": 0, "fail": 0}
+
+    async def fetcher_ok():
+        calls["ok"] += 1
+        return "good"
+
+    async def fetcher_fail():
+        calls["fail"] += 1
+        raise RuntimeError("API giu'")
+
+    await c.get_or_fetch("k", 300, fetcher_ok)
+    now[0] += 301  # scaduta
+    v, stale = await c.get_or_fetch("k", 300, fetcher_fail)
+    assert (v, stale, calls["fail"]) == ("good", True, 1)
+
+    # poll successivi dentro la pausa: stale, nessuna chiamata
+    for _ in range(20):
+        now[0] += 5
+        v, stale = await c.get_or_fetch("k", 300, fetcher_fail)
+        assert (v, stale) == ("good", True)
+    assert calls["fail"] == 1
+
+    # pausa scaduta: si riprova, e un successo la azzera
+    now[0] += 30
+    v, stale = await c.get_or_fetch("k", 300, fetcher_ok)
+    assert (v, stale, calls["ok"]) == ("good", False, 2)
+
+
+async def test_pausa_senza_cache_rilancia_ultimo_errore(tmp_path, monkeypatch):
+    import app.cache as cache_mod
+
+    now = [1000.0]
+    monkeypatch.setattr(cache_mod.time, "time", lambda: now[0])
+    c = PersistentCache(tmp_path / "c.json", failure_cooldown_s=120)
+    calls = {"n": 0}
+
+    async def fetcher_fail():
+        calls["n"] += 1
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await c.get_or_fetch("k", 300, fetcher_fail)
+    with pytest.raises(RuntimeError, match="boom"):
+        await c.get_or_fetch("k", 300, fetcher_fail)
+    assert calls["n"] == 1
